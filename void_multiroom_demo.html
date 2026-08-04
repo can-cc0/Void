@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>VOID — Çoklu Oda</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; user-select:none; }
+  html,body { height:100%; overflow:hidden; background:#000; touch-action:none; font-family:sans-serif; }
+  #joyZone { position:absolute; left:0; bottom:0; width:50%; height:50%; z-index:5; }
+  #label { position:absolute; top:14px; left:14px; color:#aaa; font-size:11px; letter-spacing:1px; z-index:5; text-shadow:0 0 6px #000; }
+  #roomName { position:absolute; top:14px; right:14px; color:#c9c2ad; font-size:12px; letter-spacing:2px; z-index:5; text-shadow:0 0 6px #000; text-transform:uppercase; }
+  #loading { position:absolute; inset:0; background:#0a0a0c; color:#c9c2ad; display:flex; align-items:center; justify-content:center; font-size:14px; letter-spacing:2px; z-index:8; }
+  #flash { position:absolute; top:45%; left:0; right:0; text-align:center; color:#c9c2ad; font-size:13px; letter-spacing:1px; opacity:0; transition:opacity 1s; z-index:6; text-shadow:0 0 8px #000; pointer-events:none; }
+  #err { position:absolute; inset:0; background:#111; color:#f88; font-family:monospace; font-size:12px; padding:16px; z-index:9; display:none; white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<div id="label">SOL: yürü · parlayan alana gir: geçiş yap</div>
+<div id="roomName"></div>
+<div id="loading">YÜKLENİYOR...</div>
+<div id="flash"></div>
+<div id="joyZone"></div>
+<div id="err"></div>
+
+<script src="three.min.js"></script>
+<script src="GLTFLoader.js"></script>
+<script>
+window.onerror = function(msg){
+  const el = document.getElementById("err");
+  el.style.display = "block";
+  el.textContent = "Hata: " + msg;
+};
+
+if (typeof THREE === "undefined" || typeof THREE.GLTFLoader === "undefined") {
+  document.getElementById("err").style.display = "block";
+  document.getElementById("err").textContent = "Kütüphaneler yüklenemedi. İnternet bağlantını kontrol et.";
+} else {
+
+/* =====================================================================
+   VOID — Aşama 4 gösterimi: gerçek 3D sahneler arasında oda geçişi
+   NOT: Tüm .glb dosyaları bu HTML ile AYNI klasörde olmalı, sayfa bir
+   yerel sunucu üzerinden açılmalı (file:// ÇALIŞMAZ).
+   ===================================================================== */
+
+const WORLD = {
+  clown: {
+    file: "neighborhood_freaky_clown__town_mystery.glb",
+    label: "Terk Edilmiş Mahalle",
+    spawn: { x:0, y:0, z:0 },
+    portal: { x:6, y:0, z:0, to:"office" },
+    npc: "new_mom_with_texture_sx_and_g1_old.glb",
+  },
+  office: {
+    file: "unfinished_beta_office_-_fnati_2_or_prototype.glb",
+    label: "Yarım Kalmış Ofis",
+    spawn: { x:0, y:0, z:0 },
+    portal: { x:-6, y:0, z:0, to:"clown" },
+    npc: null,
+  },
+};
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0f14);
+scene.fog = new THREE.FogExp2(0x0b0f14, 0.035);
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.1, 200);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+scene.add(new THREE.AmbientLight(0x445566, 0.65));
+const moon = new THREE.DirectionalLight(0x8899ff, 0.7);
+moon.position.set(-10, 20, -10);
+moon.castShadow = true;
+scene.add(moon);
+const playerLight = new THREE.PointLight(0xffcc88, 1.1, 10);
+scene.add(playerLight);
+
+// ---------- Oyuncu ----------
+function limb(radius, length, color){
+  const g = new THREE.CylinderGeometry(radius, radius*0.85, length, 8);
+  const m = new THREE.MeshStandardMaterial({ color, roughness:0.7 });
+  const mesh = new THREE.Mesh(g,m);
+  mesh.castShadow = true;
+  return mesh;
+}
+const player = new THREE.Group();
+const torso = limb(0.28,0.75,0x6b6558); torso.position.y=1.05; player.add(torso);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.22,12,10), new THREE.MeshStandardMaterial({ color:0xd8c9a8 }));
+head.position.y=1.65; head.castShadow=true; player.add(head);
+const armL = limb(0.08,0.55,0x8a8474); armL.position.set(-0.38,1.1,0);
+const armR = limb(0.08,0.55,0x8a8474); armR.position.set(0.38,1.1,0);
+player.add(armL, armR);
+const legL = limb(0.1,0.65,0x3a362c); legL.position.set(-0.13,0.35,0);
+const legR = limb(0.1,0.65,0x3a362c); legR.position.set(0.13,0.35,0);
+player.add(legL, legR);
+scene.add(player);
+
+// ---------- Oda/dünya yönetimi ----------
+const loader = new THREE.GLTFLoader();
+let worldRoot = null, portalMesh = null, npcMesh = null, npcT = 0;
+let currentRoomId = null;
+
+function flash(text){
+  const el = document.getElementById("flash");
+  el.textContent = text; el.style.opacity = 1;
+  clearTimeout(flash._t); flash._t = setTimeout(()=>el.style.opacity=0, 2600);
+}
+
+function loadRoom(id){
+  const room = WORLD[id];
+  currentRoomId = id;
+  document.getElementById("roomName").textContent = room.label;
+  document.getElementById("loading").style.display = "flex";
+
+  if (worldRoot) scene.remove(worldRoot);
+  if (portalMesh) scene.remove(portalMesh);
+  if (npcMesh) { scene.remove(npcMesh); npcMesh = null; }
+
+  loader.load(room.file, (gltf) => {
+    worldRoot = gltf.scene;
+    worldRoot.traverse(n => { if (n.isMesh){ n.castShadow = true; n.receiveShadow = true; } });
+    scene.add(worldRoot);
+    document.getElementById("loading").style.display = "none";
+  }, undefined, (err) => {
+    document.getElementById("err").style.display = "block";
+    document.getElementById("err").textContent =
+      "'" + room.file + "' yüklenemedi.\n\nDosyanın bu HTML ile aynı klasörde olduğundan ve sayfayı bir yerel sunucudan (file:// değil) açtığından emin ol.\n\n" + err;
+  });
+
+  player.position.set(room.spawn.x, room.spawn.y, room.spawn.z);
+
+  // geçiş portalı — yarı saydam, parlayan bir dikdörtgen
+  const pg = new THREE.CylinderGeometry(0.9, 0.9, 2.2, 16, 1, true);
+  const pm = new THREE.MeshBasicMaterial({ color: 0x8ac9ff, transparent:true, opacity:0.35, side: THREE.DoubleSide });
+  portalMesh = new THREE.Mesh(pg, pm);
+  portalMesh.position.set(room.portal.x, 1.1, room.portal.z);
+  scene.add(portalMesh);
+
+  if (room.npc) {
+    loader.load(room.npc, (gltf) => {
+      npcMesh = gltf.scene;
+      npcMesh.traverse(n => { if (n.isMesh){ n.castShadow = true; } });
+      npcMesh.position.set(room.spawn.x + 3, 0, room.spawn.z + 2);
+      scene.add(npcMesh);
+    });
+  }
+}
+
+loadRoom("clown");
+
+// ---------- Joystick ----------
+let vec = {x:0,y:0}, active=false, origin={x:0,y:0};
+const joyZone = document.getElementById("joyZone");
+function jstart(x,y){ active=true; origin={x,y}; }
+function jmove(x,y){ if(!active) return; let dx=x-origin.x, dy=y-origin.y; const d=Math.hypot(dx,dy),max=50; if(d>max){dx=dx/d*max; dy=dy/d*max;} vec={x:dx/max,y:dy/max}; }
+function jend(){ active=false; vec={x:0,y:0}; }
+joyZone.addEventListener("touchstart", e=>{const t=e.changedTouches[0]; jstart(t.clientX,t.clientY);}, {passive:true});
+joyZone.addEventListener("touchmove", e=>{const t=e.changedTouches[0]; jmove(t.clientX,t.clientY);}, {passive:true});
+joyZone.addEventListener("touchend", jend);
+joyZone.addEventListener("mousedown", e=>jstart(e.clientX,e.clientY));
+addEventListener("mousemove", e=> active && jmove(e.clientX,e.clientY));
+addEventListener("mouseup", jend);
+
+// ---------- Kamera ----------
+let camAngle = Math.PI;
+const camDistance = 4.3, camHeight = 2.4;
+
+// ---------- Döngü ----------
+let walkT = 0, facing = 0, last = performance.now();
+function loop(now){
+  const dt = Math.min((now-last)/1000, 0.05); last = now;
+
+  const moving = Math.hypot(vec.x,vec.y) > 0.05;
+  if (moving){
+    const moveAngle = Math.atan2(vec.x, -vec.y) + camAngle;
+    facing = moveAngle;
+    player.position.x += Math.sin(moveAngle) * 3.0 * dt;
+    player.position.z += Math.cos(moveAngle) * 3.0 * dt;
+    walkT += dt*8;
+    legL.rotation.x = Math.sin(walkT)*0.6;
+    legR.rotation.x = -Math.sin(walkT)*0.6;
+    armL.rotation.x = -Math.sin(walkT)*0.3;
+  } else {
+    legL.rotation.x *= 0.8; legR.rotation.x *= 0.8;
+  }
+  player.rotation.y = facing;
+  playerLight.position.set(player.position.x, 2, player.position.z);
+
+  // portal çarpışma kontrolü
+  if (portalMesh) {
+    const d = Math.hypot(player.position.x-portalMesh.position.x, player.position.z-portalMesh.position.z);
+    if (d < 1.0) {
+      const nextId = WORLD[currentRoomId].portal.to;
+      flash("Geçiyorsun...");
+      loadRoom(nextId);
+    }
+    portalMesh.rotation.y += dt * 0.6;
+  }
+
+  // NPC basit devriye hareketi
+  if (npcMesh) {
+    npcT += dt;
+    const room = WORLD[currentRoomId];
+    npcMesh.position.x = room.spawn.x + 3 + Math.sin(npcT*0.5)*2;
+    npcMesh.position.z = room.spawn.z + 2 + Math.cos(npcT*0.3)*1.5;
+    npcMesh.lookAt(player.position.x, npcMesh.position.y, player.position.z);
+  }
+
+  const camX = player.position.x - Math.sin(camAngle)*camDistance;
+  const camZ = player.position.z - Math.cos(camAngle)*camDistance;
+  camera.position.set(camX, camHeight, camZ);
+  camera.lookAt(player.position.x, 1.2, player.position.z);
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+}
+</script>
+</body>
+</html>
